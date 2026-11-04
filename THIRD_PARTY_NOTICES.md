@@ -1,6 +1,8 @@
 # License and third-party notices
 
-Android ART Optimizer is licensed under GNU GPL version 3 (GPL-3.0-only).
+ART Optimizer is licensed under GNU GPL version 3 (GPL-3.0-only).
+Copyright (C) 2026 daermond
+Copyright (C) 2026 Spike (spike0en)
 See [LICENSE](LICENSE) for the complete terms. There is no warranty.
 
 The APK includes these projects and their transitive runtime components:
