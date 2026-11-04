@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -7,7 +7,7 @@ import org.junit.Test
 
 class OptimizerCoreTest {
     private val target = requireNotNull(PackageId.parse("app.smarttube"))
-    private val self = requireNotNull(PackageId.parse("io.github.daermond.artoptimizer"))
+    private val self = requireNotNull(PackageId.parse("io.github.spike0en.artoptimizer"))
 
     @Test fun builtInCommandsAreExactAndTyped() {
         assertEquals("pm list packages -3", SafeCommandRenderer.render(SafeAdbCommand.ListThirdPartyPackages))
@@ -15,6 +15,8 @@ class OptimizerCoreTest {
         assertEquals("cmd package compile -m speed -f app.smarttube",
             SafeCommandRenderer.render(SafeAdbCommand.CompileSpeed(target)))
         assertEquals("pm art dump app.smarttube", SafeCommandRenderer.render(SafeAdbCommand.ArtDump(target)))
+        assertEquals("pm grant io.github.spike0en.artoptimizer android.permission.WRITE_SECURE_SETTINGS",
+            SafeCommandRenderer.render(SafeAdbCommand.GrantSecureSettings))
         assertNull(PackageId.parse("app.smarttube; id"))
     }
 
@@ -29,6 +31,9 @@ class OptimizerCoreTest {
         assertFalse(PackageOutputParser.artReportsSpeed("arm64: [status=speed-profile]"))
         assertFalse(PackageOutputParser.artReportsSpeed("arm64: [status=speed]\nsecondary: [status=verify]"))
         assertFalse(PackageOutputParser.artReportsSpeed("help: use speed to compile"))
+        assertEquals("speed", PackageOutputParser.compilerFilter("arm64: [status=speed] [reason=cmdline]"))
+        assertEquals("speed-profile", PackageOutputParser.compilerFilter("arm64: [status=speed-profile] [reason=bg-dexopt]"))
+        assertEquals("verify", PackageOutputParser.compilerFilter("arm64: [status=verify] [reason=vdex]"))
     }
 
     @Test fun compileCapabilityAcceptsHelpUsageDespiteNonzeroHelpExit() {
@@ -148,6 +153,49 @@ class OptimizerCoreTest {
         assertTrue(a.matches(a.copy()))
         assertTrue(a.copy(stableId = null).matches(b.copy(stableId = null)))
         assertFalse(a.copy(stableId = null).matches(b.copy(stableId = null, model = "Phone")))
+    }
+
+    @Test fun needsOptimizationFollowsBatchEligibilityRules() {
+        val installed = InstalledPackage(target, 10L, "1.0")
+        assertTrue(needsOptimization(installed, null))
+        val liveSpeed = InstalledPackage(target, 10L, "1.0", "speed")
+        assertFalse(needsOptimization(liveSpeed, null))
+        val liveVerify = InstalledPackage(target, 10L, "1.0", "verify")
+        assertTrue(needsOptimization(liveVerify, null))
+        val successSameVersion = OptimizationRecord(target, 10L, "speed", 100L, "Success", ValidationLevel.COMMAND)
+        assertFalse(needsOptimization(installed, successSameVersion))
+        val updatedApp = InstalledPackage(target, 11L, "1.1")
+        assertTrue(needsOptimization(updatedApp, successSameVersion))
+        val failedRecord = OptimizationRecord(target, 10L, "speed", 100L, "Compilation failed", ValidationLevel.COMMAND)
+        assertFalse(needsOptimization(installed, failedRecord))
+        val skippedRecord = OptimizationRecord(target, null, "speed", 100L, "Package is not installed", ValidationLevel.COMMAND)
+        assertFalse(needsOptimization(installed, skippedRecord))
+    }
+
+    @Test fun pendingPackagesFiltersConfiguredInstalledNeedingOptimization() {
+        val other = requireNotNull(PackageId.parse("app.other"))
+        val notInstalled = requireNotNull(PackageId.parse("app.missing"))
+        val configured = listOf(target, other, notInstalled)
+        val installed = listOf(target, other)
+        val versions = mapOf(
+            target to InstalledPackage(target, 10L, "1.0"),
+            other to InstalledPackage(other, 20L, "2.0"),
+        )
+        val records = mapOf(
+            target to OptimizationRecord(target, 10L, "speed", 100L, "Success", ValidationLevel.COMMAND),
+        )
+        assertEquals(listOf(other), pendingPackages(configured, installed, versions, records))
+        val recordsAllDone = records + (other to OptimizationRecord(other, 20L, "speed", 100L, "Success", ValidationLevel.ART_STATE))
+        assertEquals(emptyList<PackageId>(), pendingPackages(configured, installed, versions, recordsAllDone))
+    }
+
+    @Test fun pendingPackagesIncludesSystemPackagesWhenConfigured() {
+        val systemApp = requireNotNull(PackageId.parse("com.android.vending"))
+        val configured = listOf(systemApp)
+        val allInstalled = setOf(systemApp)
+        val versions = mapOf(systemApp to InstalledPackage(systemApp, 8000L, "35.0", compilerFilter = "speed-profile"))
+        val records = emptyMap<PackageId, OptimizationRecord>()
+        assertEquals(listOf(systemApp), pendingPackages(configured, allInstalled, versions, records))
     }
 
     private class FakeShell(

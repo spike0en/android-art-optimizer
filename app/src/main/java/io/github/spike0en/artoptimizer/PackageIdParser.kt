@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 @JvmInline
 value class PackageId private constructor(val value: String) {

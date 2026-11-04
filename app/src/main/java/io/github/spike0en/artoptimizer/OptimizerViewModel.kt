@@ -1,6 +1,11 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flyfishxu.kadb.mdns.MdnsEndpoint
@@ -34,10 +39,14 @@ data class UiState(
     val pairingSession: PairingSessionState = PairingSessionState(),
     val configured: List<PackageId> = emptyList(),
     val installed: List<PackageId> = emptyList(),
+    val systemApps: List<PackageId> = emptyList(),
     val versions: Map<PackageId, InstalledPackage> = emptyMap(),
+    val appLabels: Map<PackageId, String> = emptyMap(),
     val records: Map<PackageId, OptimizationRecord> = emptyMap(),
     val activeEvent: OptimizationEvent? = null,
     val running: Boolean = false,
+    val scanningArtState: Boolean = false,
+    val scanProgress: Pair<Int, Int>? = null,
     val entryFeedback: String = "",
     val compileAvailable: Boolean = false,
     val artAvailable: Boolean = false,
@@ -48,6 +57,18 @@ data class UiState(
     val consoleOutput: String = "",
     val consoleResult: String = "",
     val consoleHistory: List<String> = emptyList(),
+    val isPaired: Boolean = false,
+    val darkMode: Boolean? = null,
+    val secureSettingsGranted: Boolean = false,
+) {
+    val allInstalled: Set<PackageId> get() = (installed + systemApps).toSet()
+}
+
+private data class LocalPackageInventory(
+    val userPackages: List<PackageId>,
+    val systemPackages: List<PackageId>,
+    val versions: Map<PackageId, InstalledPackage>,
+    val labels: Map<PackageId, String>,
 )
 
 class OptimizerViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,13 +76,27 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
     private val persistence = AppPersistence(application)
     private val optimizer = ArtOptimizer(transport)
     private val self = requireNotNull(PackageId.parse(application.packageName))
+
+    private fun isUserApp(id: PackageId): Boolean {
+        if (id == self) return false
+        return runCatching {
+            val appInfo = getApplication<Application>().packageManager.getApplicationInfo(id.value, 0)
+            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isUpdatedSystem = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            !isSystem && !isUpdatedSystem
+        }.getOrDefault(false)
+    }
+
     private val mutable = MutableStateFlow(UiState(
-        configured = persistence.packages(),
+        configured = persistence.packages().filter { it != self },
         records = persistence.records(),
         versions = persistence.seenVersions(),
         profile = persistence.profile(),
         consoleWarningAccepted = persistence.consoleWarningAccepted,
         consoleHistory = persistence.history(),
+        isPaired = persistence.paired && transport.hasCredential,
+        darkMode = persistence.darkMode,
+        secureSettingsGranted = application.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED,
     ))
     val state: StateFlow<UiState> = mutable.asStateFlow()
     private var connectionJob: Job? = null
@@ -72,6 +107,21 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
     private var recoveryJob: Job? = null
 
     init {
+        tryEnableWirelessDebuggingIfAuthorized()
+        val cleaned = persistence.packages().filter { it != self }
+        if (cleaned.size != persistence.packages().size) {
+            persistence.savePackages(cleaned)
+        }
+        val local = loadLocalInstalledInfo()
+        if (local.userPackages.isNotEmpty() || local.systemPackages.isNotEmpty()) {
+            mutable.update { it.copy(
+                configured = cleaned,
+                installed = local.userPackages,
+                systemApps = local.systemPackages,
+                versions = local.versions + it.versions,
+                appLabels = local.labels + it.appLabels,
+            ) }
+        }
         transport.startDiscovery()
         viewModelScope.launch {
             transport.discovery.collect { found ->
@@ -85,7 +135,10 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             PairingSessionStore.state.collect { session ->
                 mutable.update { it.copy(pairingSession = session) }
-                if (session.status == PairingStatus.PAIRED) retry()
+                if (session.status == PairingStatus.PAIRED) {
+                    mutable.update { it.copy(isPaired = true) }
+                    retry()
+                }
             }
         }
         viewModelScope.launch {
@@ -101,8 +154,71 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
                 if (action != NetworkRecovery.KEEP) networkChanged(action)
             }
         }
-        if ((persistence.paired && transport.hasCredential) || transport.network.value.hasEthernet) retry()
-        else mutable.update { it.copy(connection = ConnectionPhase.NOT_PAIRED) }
+        if ((persistence.paired && transport.hasCredential) || transport.network.value.hasEthernet) {
+            tryEnableWirelessDebuggingIfAuthorized()
+            retry()
+        } else mutable.update { it.copy(connection = ConnectionPhase.NOT_PAIRED) }
+    }
+
+    private fun tryEnableWirelessDebuggingIfAuthorized() {
+        val app = getApplication<Application>()
+        try {
+            if (app.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) {
+                val enabled = Settings.Global.getInt(app.contentResolver, "adb_wifi_enabled", 0)
+                if (enabled == 0) {
+                    Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 1)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun tryDisableWirelessDebuggingIfAuthorized() {
+        val app = getApplication<Application>()
+        try {
+            if (app.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) {
+                Settings.Global.putInt(app.contentResolver, "adb_wifi_enabled", 0)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun loadLocalInstalledInfo(): LocalPackageInventory {
+        val pm = getApplication<Application>().packageManager
+        return runCatching {
+            val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
+            } else {
+                pm.getInstalledPackages(0)
+            }
+            val userIds = mutableListOf<PackageId>()
+            val systemIds = mutableListOf<PackageId>()
+            val versions = mutableMapOf<PackageId, InstalledPackage>()
+            val labels = mutableMapOf<PackageId, String>()
+            for (info in packages) {
+                val appInfo = info.applicationInfo ?: continue
+                val id = PackageId.parse(info.packageName) ?: continue
+                if (id == self) continue
+                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isUpdatedSystem = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                if (isSystem || isUpdatedSystem) {
+                    systemIds += id
+                } else {
+                    userIds += id
+                }
+                val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    info.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    info.versionCode.toLong()
+                }
+                val name = info.versionName.orEmpty().ifBlank { "unknown" }
+                versions[id] = InstalledPackage(id, code, name, compilerFilter = null)
+                val label = pm.getApplicationLabel(appInfo).toString()
+                if (label.isNotBlank() && label != id.value) {
+                    labels[id] = label
+                }
+            }
+            LocalPackageInventory(userIds, systemIds, versions, labels)
+        }.getOrDefault(LocalPackageInventory(emptyList(), emptyList(), emptyMap(), emptyMap()))
     }
 
     private fun networkChanged(action: NetworkRecovery) {
@@ -130,6 +246,7 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun retry() {
         if (mutable.value.running || mutable.value.consoleRunning) return
+        tryEnableWirelessDebuggingIfAuthorized()
         refreshJob?.cancel()
         capabilityJob?.cancel()
         transport.disconnect()
@@ -153,6 +270,7 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun connectToDiscovered(saved: DeviceProfile?) {
+        tryEnableWirelessDebuggingIfAuthorized()
         val wired = transport.network.value.hasEthernet
         mutable.update { it.copy(connection = ConnectionPhase.SEARCHING_CONNECT, endpoint = null,
             detail = if (wired) "Ethernet detected. Enable USB debugging on TVs that use it for network ADB, and accept Android's authorization prompt if shown."
@@ -174,7 +292,7 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
             mutable.update { it.copy(connection = ConnectionPhase.CONNECTING,
                 detail = if (endpoint.kind == AdbConnectionKind.ETHERNET_TCP)
                     "Connecting over Ethernet. Enable USB debugging and accept this app's Android authorization prompt if shown."
-                else "Connecting to ${endpoint.name}") }
+                else "Connecting to Wireless Debugging on local network...") }
             try {
                 val profile = transport.connect(endpoint)
                 if (saved != null && !profile.matches(saved)) {
@@ -185,7 +303,7 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
                 persistence.saveProfile(profile)
                 persistence.paired = true
                 mutable.update { it.copy(connection = ConnectionPhase.CONNECTED, profile = profile,
-                    endpoint = endpoint,
+                    endpoint = endpoint, isPaired = true,
                     detail = "Connected over ${LocalConnectionPolicy.connectionLabel(endpoint, transport.network.value)}; " +
                         if (profile.strongIdentity) "device identity verified" else "model-based identity check only") }
                 probeCapabilities().join()
@@ -202,6 +320,25 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
             detail = if (wrongDevice) "Discovered device did not match the saved profile"
                 else if (wired) "Ethernet ADB unavailable or not authorized. Enable USB debugging in Developer Options, accept Android's authorization prompt, then Retry. Some devices do not expose ADB over Ethernet."
                 else "Could not authenticate. Retry or Pair Again if authorization was revoked.") }
+    }
+
+    fun disconnectAndTurnOffWirelessDebugging() {
+        recoveryJob?.cancel()
+        connectionJob?.cancel()
+        refreshJob?.cancel()
+        capabilityJob?.cancel()
+        optimizationJob?.cancel()
+        consoleJob?.cancel()
+        transport.disconnect()
+        tryDisableWirelessDebuggingIfAuthorized()
+        mutable.update { it.copy(
+            connection = ConnectionPhase.UNAVAILABLE,
+            endpoint = null,
+            compileAvailable = false,
+            artAvailable = false,
+            shellUid = "",
+            detail = "Disconnected. Wireless debugging turned off."
+        ) }
     }
 
     fun pairAgain() {
@@ -222,9 +359,12 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
                 detail = "Could not clear the pairing credential. Retry Pair Again.") }
             return
         }
+        val local = loadLocalInstalledInfo()
         mutable.update { it.copy(connection = ConnectionPhase.NOT_PAIRED, profile = null,
-            endpoint = null,
-            compileAvailable = false, artAvailable = false, shellUid = "", installed = emptyList(),
+            endpoint = null, isPaired = false,
+            compileAvailable = false, artAvailable = false, shellUid = "",
+            installed = local.userPackages, systemApps = local.systemPackages,
+            versions = local.versions, appLabels = local.labels,
             detail = "Choose a pairing method below, then open the Wireless Debugging pairing-code dialog.") }
         if (transport.network.value.hasEthernet) retry()
     }
@@ -232,27 +372,56 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
     fun refreshApps(): Job {
         refreshJob?.takeIf { it.isActive }?.let { return it }
         return viewModelScope.launch {
+            val local = loadLocalInstalledInfo()
+            if (local.userPackages.isNotEmpty() || local.systemPackages.isNotEmpty()) {
+                mutable.update { it.copy(
+                    installed = local.userPackages,
+                    systemApps = local.systemPackages,
+                    versions = local.versions + it.versions,
+                    appLabels = local.labels + it.appLabels,
+                ) }
+            }
             if (mutable.value.connection != ConnectionPhase.CONNECTED) return@launch
             try {
                 val response = transport.shell(SafeAdbCommand.ListThirdPartyPackages)
-                if (!response.succeeded) throw IllegalStateException()
-                val discovered = PackageOutputParser.thirdPartyPackages(response.stdout)
-                val installedConfigured = mutableListOf<PackageId>()
-                val versions = buildMap {
-                    for (id in mutable.value.configured) {
-                        val path = transport.shell(SafeAdbCommand.PackagePath(id))
-                        if (path.succeeded && path.stdout.contains("package:")) {
-                            installedConfigured += id
-                            val dump = transport.shell(SafeAdbCommand.PackageDump(id))
+                val discoveredUser = if (response.succeeded) {
+                    PackageOutputParser.thirdPartyPackages(response.stdout).filter(::isUserApp)
+                } else emptyList()
+                val cleanInstalled = (local.userPackages + discoveredUser).distinct()
+                val cleanSystem = local.systemPackages.distinct()
+                val cleanConfigured = mutable.value.configured.filter { it != self }
+                if (cleanConfigured.size != mutable.value.configured.size) {
+                    persistence.savePackages(cleanConfigured)
+                }
+                val allKnown = (cleanInstalled + cleanSystem).toSet()
+                val toScan = cleanConfigured.filter { id -> id in allKnown }
+                if (toScan.isNotEmpty()) {
+                    mutable.update { it.copy(scanningArtState = true, scanProgress = 0 to toScan.size) }
+                }
+                val versions = mutable.value.versions.toMutableMap()
+                toScan.forEachIndexed { index, id ->
+                    try {
+                        val dump = transport.shell(SafeAdbCommand.PackageDump(id))
+                        if (dump.succeeded) {
                             val (code, name) = PackageOutputParser.version(dump.stdout)
-                            put(id, InstalledPackage(id, code, name))
+                            val filter = PackageOutputParser.compilerFilter(dump.stdout)
+                            versions[id] = InstalledPackage(id, code, name, filter)
                         }
-                    }
+                    } catch (_: Exception) {}
+                    mutable.update { it.copy(
+                        scanProgress = (index + 1) to toScan.size,
+                        versions = versions.toMap()
+                    ) }
                 }
                 persistence.saveSeenVersions(versions)
-                mutable.update { current -> if (current.connection == ConnectionPhase.CONNECTED)
-                    current.copy(installed = (discovered + installedConfigured).distinct(), versions = versions)
-                    else current }
+                mutable.update { current ->
+                    current.copy(
+                        installed = cleanInstalled,
+                        systemApps = cleanSystem,
+                        configured = cleanConfigured,
+                        versions = versions,
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (lost: AdbConnectionException) {
@@ -260,6 +429,8 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (_: Exception) {
                 mutable.update { current -> if (current.connection == ConnectionPhase.CONNECTED)
                     current.copy(detail = "Connected, but package discovery failed. Retry refresh.") else current }
+            } finally {
+                mutable.update { it.copy(scanningArtState = false, scanProgress = null) }
             }
         }.also { refreshJob = it }
     }
@@ -270,10 +441,17 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
             // OEMs may support dump while rejecting the undocumented `art help` sub-command.
             val art = transport.shell(SafeAdbCommand.ArtDump(self))
             val uid = transport.shell(SafeAdbCommand.ShellUid).stdout.trim()
+            val app = getApplication<Application>()
+            var secureGranted = app.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+            if (!secureGranted) {
+                transport.shell(SafeAdbCommand.GrantSecureSettings)
+                secureGranted = app.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+            }
             mutable.update { if (it.connection != ConnectionPhase.CONNECTED) it else it.copy(
                 compileAvailable = CapabilityProbe.supportsCompile(compile),
                 artAvailable = art.succeeded,
                 shellUid = uid.take(20),
+                secureSettingsGranted = secureGranted,
             ) }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -289,11 +467,17 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun addPackages(raw: String) {
         val parsed = PackageIdParser.parseCsv(raw)
-        val combined = (mutable.value.configured + parsed.valid).distinct()
+        val valid = parsed.valid.filter { it != self }
+        val combined = (mutable.value.configured.filter { it != self } + valid).distinct()
         persistence.savePackages(combined)
-        mutable.update { it.copy(configured = combined,
-            entryFeedback = if (parsed.invalid.isEmpty()) "Added ${parsed.valid.size} valid package(s)"
-                else "Rejected: ${parsed.invalid.joinToString().take(180)}") }
+        val selfRejected = parsed.valid.any { it == self }
+        val feedback = when {
+            selfRejected -> "The optimizer cannot optimize itself"
+            parsed.invalid.isNotEmpty() -> "Rejected: ${parsed.invalid.joinToString().take(180)}"
+            valid.isNotEmpty() -> "Added ${valid.size} package(s)"
+            else -> "No valid packages entered"
+        }
+        mutable.update { it.copy(configured = combined, entryFeedback = feedback) }
         refreshApps()
     }
 
@@ -301,6 +485,12 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
         val remaining = mutable.value.configured - id
         persistence.savePackages(remaining)
         mutable.update { it.copy(configured = remaining) }
+    }
+
+    fun clearConfigured() {
+        if (mutable.value.running) return
+        persistence.savePackages(emptyList())
+        mutable.update { it.copy(configured = emptyList()) }
     }
 
     fun optimize(ids: List<PackageId>) {
@@ -324,6 +514,26 @@ class OptimizerViewModel(application: Application) : AndroidViewModel(applicatio
                 mutable.update { it.copy(running = false) }
             }
         }
+    }
+
+    fun optimizeNeeded() {
+        val pending = pendingPackages(
+            mutable.value.configured,
+            mutable.value.allInstalled,
+            mutable.value.versions,
+            mutable.value.records,
+        )
+        if (pending.isEmpty()) {
+            mutable.update { it.copy(entryFeedback = "All configured packages are up to date") }
+            return
+        }
+        optimize(pending)
+    }
+
+    fun toggleTheme(isDark: Boolean) {
+        val next = !isDark
+        persistence.darkMode = next
+        mutable.update { it.copy(darkMode = next) }
     }
 
     fun acceptConsoleWarning() {

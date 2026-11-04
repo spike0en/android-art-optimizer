@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -21,6 +21,7 @@ sealed interface SafeAdbCommand {
     data class ForceStop(val packageId: PackageId) : SafeAdbCommand
     data class CompileSpeed(val packageId: PackageId) : SafeAdbCommand
     data class ArtDump(val packageId: PackageId) : SafeAdbCommand
+    data object GrantSecureSettings : SafeAdbCommand
 }
 
 object SafeCommandRenderer {
@@ -40,6 +41,7 @@ object SafeCommandRenderer {
         is SafeAdbCommand.ForceStop -> "am force-stop ${command.packageId.value}"
         is SafeAdbCommand.CompileSpeed -> "cmd package compile -m speed -f ${command.packageId.value}"
         is SafeAdbCommand.ArtDump -> "pm art dump ${command.packageId.value}"
+        SafeAdbCommand.GrantSecureSettings -> "pm grant io.github.spike0en.artoptimizer android.permission.WRITE_SECURE_SETTINGS"
     }
 }
 
@@ -65,7 +67,7 @@ interface ConsoleShell {
     suspend fun shellRaw(command: String): ShellResult
 }
 
-data class InstalledPackage(val id: PackageId, val versionCode: Long?, val versionName: String?)
+data class InstalledPackage(val id: PackageId, val versionCode: Long?, val versionName: String?, val compilerFilter: String? = null)
 
 object PackageOutputParser {
     private val versionCode = Regex("\\bversionCode=(\\d+)")
@@ -82,9 +84,17 @@ object PackageOutputParser {
         versionCode.find(output)?.groupValues?.get(1)?.toLongOrNull() to
             versionName.find(output)?.groupValues?.get(1)
 
+    private val statusRegex = Regex("(?:\\[|\\b)status=([^]\\s]+)")
+    private val compilerFilterRegex = Regex("(?im)compiler.?filter\\s*[:=]\\s*([^\\s]+)")
+
+    fun compilerFilter(output: String): String? {
+        val statuses = statusRegex.findAll(output).map { it.groupValues[1] }.toList()
+        if (statuses.isNotEmpty()) return if (statuses.all { it == "speed" }) "speed" else statuses.first()
+        return compilerFilterRegex.find(output)?.groupValues?.get(1)
+    }
+
     fun artReportsSpeed(output: String): Boolean {
-        val statuses = Regex("(?:\\[|\\b)status=([^]\\s]+)").findAll(output)
-            .map { it.groupValues[1] }.toList()
+        val statuses = statusRegex.findAll(output).map { it.groupValues[1] }.toList()
         if (statuses.isNotEmpty()) return statuses.all { it == "speed" }
         return Regex("(?im)compiler.?filter\\s*[:=]\\s*speed(?:\\s|$)").containsMatchIn(output)
     }
@@ -106,6 +116,22 @@ data class OptimizationRecord(
 fun updatedSinceOptimization(installedVersionCode: Long?, record: OptimizationRecord?): Boolean =
     installedVersionCode != null && record?.optimizedVersionCode != null &&
         installedVersionCode != record.optimizedVersionCode
+
+fun needsOptimization(installed: InstalledPackage?, record: OptimizationRecord?): Boolean {
+    if (installed?.compilerFilter == "speed") return false
+    if (record == null) return true
+    if (record.result != "Success") return false
+    return updatedSinceOptimization(installed?.versionCode, record)
+}
+
+fun pendingPackages(
+    configured: List<PackageId>,
+    installed: Collection<PackageId>,
+    versions: Map<PackageId, InstalledPackage>,
+    records: Map<PackageId, OptimizationRecord>,
+): List<PackageId> = configured.filter { id ->
+    id in installed && needsOptimization(versions[id], records[id])
+}
 
 data class OptimizationEvent(
     val packageId: PackageId,

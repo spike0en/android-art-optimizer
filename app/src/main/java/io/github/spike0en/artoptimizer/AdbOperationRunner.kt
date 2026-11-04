@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers

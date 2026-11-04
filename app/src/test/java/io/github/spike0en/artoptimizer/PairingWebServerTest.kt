@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "io.github.daermond.artoptimizer"
+    namespace = "io.github.spike0en.artoptimizer"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "io.github.daermond.artoptimizer"
+        applicationId = "io.github.spike0en.artoptimizer"
         minSdk = 30
         targetSdk = 35
-        versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "0.2.0-dev"
+        versionCode = (System.getenv("VERSION_CODE") ?: "10000").toInt()
+        versionName = System.getenv("VERSION_NAME") ?: "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

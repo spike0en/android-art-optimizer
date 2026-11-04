@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -32,5 +32,11 @@ class PackageIdParserTest {
         val result = PackageIdParser.parseCsv("app.smarttube, bad package, com.good.app")
         assertEquals(listOf("app.smarttube", "com.good.app"), result.valid.map { it.value })
         assertEquals(listOf("bad package"), result.invalid)
+    }
+
+    @Test
+    fun csvParsingAcceptsSystemPackages() {
+        val result = PackageIdParser.parseCsv("com.android.vending, com.google.android.youtube")
+        assertEquals(listOf("com.android.vending", "com.google.android.youtube"), result.valid.map { it.value })
     }
 }

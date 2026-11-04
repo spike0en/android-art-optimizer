@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll

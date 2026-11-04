@@ -1,4 +1,4 @@
-package io.github.daermond.artoptimizer
+package io.github.spike0en.artoptimizer
 
 import android.Manifest
 import android.app.Notification
@@ -238,10 +238,10 @@ class PairingService : Service() {
     }
 
     companion object {
-        const val ACTION_START_NOTIFICATION = "io.github.daermond.artoptimizer.START_NOTIFICATION_PAIRING"
-        const val ACTION_START_WEB = "io.github.daermond.artoptimizer.START_WEB_PAIRING"
-        const val ACTION_SUBMIT = "io.github.daermond.artoptimizer.SUBMIT_PAIRING_CODE"
-        const val ACTION_STOP = "io.github.daermond.artoptimizer.STOP_PAIRING"
+        const val ACTION_START_NOTIFICATION = "io.github.spike0en.artoptimizer.START_NOTIFICATION_PAIRING"
+        const val ACTION_START_WEB = "io.github.spike0en.artoptimizer.START_WEB_PAIRING"
+        const val ACTION_SUBMIT = "io.github.spike0en.artoptimizer.SUBMIT_PAIRING_CODE"
+        const val ACTION_STOP = "io.github.spike0en.artoptimizer.STOP_PAIRING"
         const val EXTRA_CODE = "pairing_code"
         const val EXTRA_SESSION = "pairing_session"
         const val REMOTE_INPUT_KEY = "reply_code"
