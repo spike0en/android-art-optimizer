@@ -6,23 +6,25 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Material 3 Expressive Design Tokens.
- * Exact published geometry, motion springs, corner radii, and type scale from M3 Expressive.
- */
 object M3ExpressiveTokens {
-    // 10-Step Corner Radius Scale
     val CornerNone = RoundedCornerShape(0.dp)
     val CornerExtraSmall = RoundedCornerShape(4.dp)
     val CornerSmall = RoundedCornerShape(8.dp)
@@ -34,30 +36,22 @@ object M3ExpressiveTokens {
     val CornerExtraExtraLarge = RoundedCornerShape(48.dp)
     val CornerFull = CircleShape
 
-    /**
-     * Optical Roundness Rule for nested containers:
-     * inner radius = outer radius - padding (minimum 0dp).
-     */
+    /** Optical roundness for nested containers: inner = outer - padding. */
     fun nestedCorner(outer: Dp, padding: Dp): RoundedCornerShape {
         val inner = (outer - padding).coerceAtLeast(0.dp)
         return RoundedCornerShape(inner)
     }
 
-    // Motion Springs: Expressive Scheme
     fun <T> spatialDefault() = spring<T>(dampingRatio = 0.8f, stiffness = 380f)
     fun <T> spatialFast() = spring<T>(dampingRatio = 0.6f, stiffness = 800f)
     fun <T> spatialSlow() = spring<T>(dampingRatio = 0.8f, stiffness = 200f)
 
-    // Effects Springs (color & opacity - damping 1.0, no overshoot)
+    // Effects springs use damping 1.0 so color and opacity never overshoot.
     fun <T> effectsDefault() = spring<T>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 1600f)
     fun <T> effectsFast() = spring<T>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 3800f)
     fun <T> effectsSlow() = spring<T>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 800f)
 }
 
-/**
- * Emphasized Typography Tokens per M3 Expressive (May 2025).
- * Used for selective hierarchy: headlines, actions, badges, and key moments.
- */
 @Immutable
 data class EmphasizedTypography(
     val headlineLargeEmphasized: TextStyle = TextStyle(
@@ -134,14 +128,71 @@ data class EmphasizedTypography(
     ),
 )
 
-val LocalEmphasizedTypography = androidx.compose.runtime.staticCompositionLocalOf {
-    EmphasizedTypography()
+@Immutable
+data class ExpressiveStatusColors(
+    val connected: Color,
+    val searching: Color,
+    val warning: Color,
+    val error: Color,
+    val muted: Color,
+)
+
+private val DarkStatusColors = ExpressiveStatusColors(
+    connected = Color(0xFF7FD991),
+    searching = Color(0xFFFFCA61),
+    warning = Color(0xFFFFB86B),
+    error = Color(0xFFF2B8B5),
+    muted = Color(0xFF938F99),
+)
+
+private val LightStatusColors = ExpressiveStatusColors(
+    connected = Color(0xFF1E7E3E),
+    searching = Color(0xFF9A6700),
+    warning = Color(0xFFB35A00),
+    error = Color(0xFFB3261E),
+    muted = Color(0xFF79747E),
+)
+
+@Immutable
+data class AdaptiveLayoutInfo(
+    val isTv: Boolean = false,
+    val windowWidthDp: Dp = 360.dp,
+    val isCompact: Boolean = true,
+    val isMedium: Boolean = false,
+    val isExpanded: Boolean = false,
+    val useRail: Boolean = false,
+    val expandRail: Boolean = false,
+    val useTwoPane: Boolean = false,
+    val gridColumns: Int = 1,
+) {
+    companion object {
+        fun from(width: Dp, isTv: Boolean): AdaptiveLayoutInfo {
+            val compact = width < 600.dp
+            val medium = width >= 600.dp && width < 840.dp
+            val expanded = width >= 840.dp
+            val rail = isTv || width >= 600.dp
+            val expandRail = (isTv && width >= 800.dp) || width >= 1000.dp
+            val twoPane = width >= 760.dp
+            return AdaptiveLayoutInfo(
+                isTv = isTv,
+                windowWidthDp = width,
+                isCompact = compact,
+                isMedium = medium,
+                isExpanded = expanded,
+                useRail = rail,
+                expandRail = expandRail,
+                useTwoPane = twoPane,
+                gridColumns = if (twoPane) 2 else 1,
+            )
+        }
+    }
 }
 
-/**
- * Calibrated AMOLED Dark Color Scheme for M3 Expressive.
- * Pure black background (#000000) for OLED panels, with calibrated tonal surface containers.
- */
+val LocalEmphasizedTypography = staticCompositionLocalOf { EmphasizedTypography() }
+val LocalExpressiveStatusColors = staticCompositionLocalOf { DarkStatusColors }
+val LocalIsTv = staticCompositionLocalOf { false }
+val LocalAdaptiveLayout = staticCompositionLocalOf { AdaptiveLayoutInfo() }
+
 val AmoledDarkColorScheme = darkColorScheme(
     primary = Color(0xFFD0BCFF),
     onPrimary = Color(0xFF381E72),
@@ -163,20 +214,17 @@ val AmoledDarkColorScheme = darkColorScheme(
     onBackground = Color(0xFFE6E1E5),
     surface = Color(0xFF000000),
     onSurface = Color(0xFFE6E1E5),
-    surfaceVariant = Color(0xFF141416),
+    surfaceVariant = Color(0xFF1A1920),
     onSurfaceVariant = Color(0xFFCAC4D0),
     surfaceContainerLowest = Color(0xFF000000),
-    surfaceContainerLow = Color(0xFF0E0E10),
-    surfaceContainer = Color(0xFF141416),
-    surfaceContainerHigh = Color(0xFF1E1E22),
-    surfaceContainerHighest = Color(0xFF28282D),
-    outline = Color(0xFF55555A),
-    outlineVariant = Color(0xFF2E2E32),
+    surfaceContainerLow = Color(0xFF0F0E13),
+    surfaceContainer = Color(0xFF15141A),
+    surfaceContainerHigh = Color(0xFF1F1D26),
+    surfaceContainerHighest = Color(0xFF2A2833),
+    outline = Color(0xFF938F99),
+    outlineVariant = Color(0xFF49454F),
 )
 
-/**
- * Expressive Light Color Scheme.
- */
 val ExpressiveLightColorScheme = lightColorScheme(
     primary = Color(0xFF6750A4),
     onPrimary = Color(0xFFFFFFFF),
@@ -221,25 +269,35 @@ fun M3ExpressiveTheme(
             background = Color(0xFF000000),
             surface = Color(0xFF000000),
             surfaceContainerLowest = Color(0xFF000000),
-            surfaceContainerLow = Color(0xFF0E0E10),
-            surfaceContainer = Color(0xFF141416),
-            surfaceContainerHigh = Color(0xFF1E1E22),
-            surfaceContainerHighest = Color(0xFF28282D),
+            surfaceContainerLow = Color(0xFF0F0E13),
+            surfaceContainer = Color(0xFF15141A),
+            surfaceContainerHigh = Color(0xFF1F1D26),
+            surfaceContainerHighest = Color(0xFF2A2833),
         )
         supportsDynamic && !isDark -> dynamicLightColorScheme(context)
         isDark -> AmoledDarkColorScheme
         else -> ExpressiveLightColorScheme
     }
 
+    val statusColors = if (isDark) DarkStatusColors else LightStatusColors
     val emphasizedTypography = EmphasizedTypography()
+    val shapes = Shapes(
+        extraSmall = M3ExpressiveTokens.CornerExtraSmall,
+        small = M3ExpressiveTokens.CornerSmall,
+        medium = M3ExpressiveTokens.CornerMedium,
+        large = M3ExpressiveTokens.CornerLarge,
+        extraLarge = M3ExpressiveTokens.CornerExtraLarge,
+    )
 
-    androidx.compose.runtime.CompositionLocalProvider(
-        LocalEmphasizedTypography provides emphasizedTypography
+    CompositionLocalProvider(
+        LocalEmphasizedTypography provides emphasizedTypography,
+        LocalExpressiveStatusColors provides statusColors,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
+            shapes = shapes,
             typography = Typography(),
-            content = content
+            content = content,
         )
     }
 }
