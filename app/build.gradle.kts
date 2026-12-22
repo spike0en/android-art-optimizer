@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.spike0en.artoptimizer"
         minSdk = 30
         targetSdk = 35
-        versionCode = (System.getenv("VERSION_CODE") ?: "10000").toInt()
-        versionName = System.getenv("VERSION_NAME") ?: "1.0.0"
+        versionCode = (System.getenv("VERSION_CODE") ?: "2000000").toInt()
+        versionName = System.getenv("VERSION_NAME") ?: "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -42,21 +42,41 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        aidl = true
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    androidResources {
+        localeFilters += listOf("en")
+    }
 
     packaging {
-        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        resources.excludes += setOf(
+            "/META-INF/{AL2.0,LGPL2.1}",
+            "/META-INF/*.version",
+            "/META-INF/androidx/**",
+            "/org/bouncycastle/pqc/**",
+            "/org/bouncycastle/x509/CertPathReviewerMessages*.properties",
+            "/org/bouncycastle/pkix/CertPathReviewerMessages*.properties",
+            "/DebugProbesKt.bin",
+            "/kotlin-tooling-metadata.json",
+            "/kotlin/**/*.kotlin_builtins",
+        )
     }
+}
+
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
 }
 
 dependencies {
@@ -75,6 +95,8 @@ dependencies {
     implementation("com.flyfishxu:kadb:2.1.4")
     implementation("com.flyfishxu:kadb-mdns:2.1.4")
     implementation("com.google.zxing:core:3.5.4")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 
