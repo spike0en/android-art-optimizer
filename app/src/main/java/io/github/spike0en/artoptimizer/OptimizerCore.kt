@@ -4,6 +4,21 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.CancellationException
 
+enum class CompilerFilter(val flag: String) {
+    SPEED("speed"),
+    SPEED_PROFILE("speed-profile");
+
+    fun isSatisfiedBy(liveFilter: String?): Boolean = when (this) {
+        SPEED -> liveFilter == SPEED.flag
+        SPEED_PROFILE -> liveFilter == SPEED_PROFILE.flag || liveFilter == SPEED.flag
+    }
+
+    companion object {
+        fun fromFlag(raw: String?): CompilerFilter? = entries.firstOrNull { it.flag == raw }
+        fun defaultForDevice(isTv: Boolean): CompilerFilter = if (isTv) SPEED else SPEED_PROFILE
+    }
+}
+
 /** Only these commands can be produced by the built-in workflow. */
 sealed interface SafeAdbCommand {
     data object ListThirdPartyPackages : SafeAdbCommand
@@ -20,7 +35,10 @@ sealed interface SafeAdbCommand {
     data class PackageDump(val packageId: PackageId) : SafeAdbCommand
     data class ForceStop(val packageId: PackageId) : SafeAdbCommand
     data class CompileSpeed(val packageId: PackageId) : SafeAdbCommand
+    data class CompileSpeedProfile(val packageId: PackageId) : SafeAdbCommand
     data class ArtDump(val packageId: PackageId) : SafeAdbCommand
+    data object DeviceSnapshot : SafeAdbCommand
+    data object DexoptDump : SafeAdbCommand
     data object GrantSecureSettings : SafeAdbCommand
 }
 
@@ -40,7 +58,11 @@ object SafeCommandRenderer {
         is SafeAdbCommand.PackageDump -> "dumpsys package ${command.packageId.value}"
         is SafeAdbCommand.ForceStop -> "am force-stop ${command.packageId.value}"
         is SafeAdbCommand.CompileSpeed -> "cmd package compile -m speed -f ${command.packageId.value}"
+        is SafeAdbCommand.CompileSpeedProfile -> "cmd package compile -m speed-profile -f ${command.packageId.value}"
         is SafeAdbCommand.ArtDump -> "pm art dump ${command.packageId.value}"
+        SafeAdbCommand.DeviceSnapshot ->
+            "echo \"__PROBE__=art-optimizer-ready\"; echo \"__ID__=$(settings get secure android_id)\"; echo \"__MFR__=$(getprop ro.product.manufacturer)\"; echo \"__MDL__=$(getprop ro.product.model)\"; echo \"__REL__=$(getprop ro.build.version.release)\"; echo \"__SDK__=$(getprop ro.build.version.sdk)\""
+        SafeAdbCommand.DexoptDump -> "dumpsys package dexopt"
         SafeAdbCommand.GrantSecureSettings -> "pm grant io.github.spike0en.artoptimizer android.permission.WRITE_SECURE_SETTINGS"
     }
 }
@@ -86,18 +108,102 @@ object PackageOutputParser {
 
     private val statusRegex = Regex("(?:\\[|\\b)status=([^]\\s]+)")
     private val compilerFilterRegex = Regex("(?im)compiler.?filter\\s*[:=]\\s*([^\\s]+)")
+    private val packageHeaderRegex = Regex("^\\s*\\[([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)\\]\\s*$")
+
+    private fun filterRank(status: String): Int = when (status) {
+        "speed" -> 3
+        "speed-profile" -> 2
+        else -> 1
+    }
+
+    private fun isSecondaryDexHeader(line: String): Boolean =
+        line.trimStart().startsWith("known secondary dex files:", ignoreCase = true)
+
+    private fun primaryDexStatuses(output: String): List<String> = buildList {
+        for (line in output.lineSequence()) {
+            if (isSecondaryDexHeader(line)) break
+            statusRegex.findAll(line).forEach { add(it.groupValues[1]) }
+        }
+    }
 
     fun compilerFilter(output: String): String? {
-        val statuses = statusRegex.findAll(output).map { it.groupValues[1] }.toList()
-        if (statuses.isNotEmpty()) return if (statuses.all { it == "speed" }) "speed" else statuses.first()
+        val statuses = primaryDexStatuses(output)
+        if (statuses.isNotEmpty()) {
+            return statuses.reduce { weakest, next ->
+                if (filterRank(next) < filterRank(weakest)) next else weakest
+            }
+        }
         return compilerFilterRegex.find(output)?.groupValues?.get(1)
     }
 
-    fun artReportsSpeed(output: String): Boolean {
-        val statuses = statusRegex.findAll(output).map { it.groupValues[1] }.toList()
-        if (statuses.isNotEmpty()) return statuses.all { it == "speed" }
-        return Regex("(?im)compiler.?filter\\s*[:=]\\s*speed(?:\\s|$)").containsMatchIn(output)
+    fun parseDeviceSnapshot(output: String): DeviceProfile? {
+        val values = mutableMapOf<String, String>()
+        output.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            val sep = trimmed.indexOf('=')
+            if (sep > 0 && trimmed.startsWith("__")) {
+                val key = trimmed.substring(0, sep)
+                val value = trimmed.substring(sep + 1).trim().take(120)
+                values[key] = value
+            }
+        }
+        if (values["__PROBE__"] != "art-optimizer-ready") return null
+        val manufacturer = values["__MFR__"]?.takeIf { it.isNotBlank() } ?: return null
+        val model = values["__MDL__"]?.takeIf { it.isNotBlank() } ?: return null
+        val release = values["__REL__"]?.takeIf { it.isNotBlank() } ?: return null
+        val sdk = values["__SDK__"]?.takeIf { it.isNotBlank() } ?: return null
+        val stableId = values["__ID__"]?.takeUnless {
+            it.isBlank() || it == "null" || it == "unknown"
+        }
+        return DeviceProfile(manufacturer, model, release, sdk, stableId)
     }
+
+    fun bulkCompilerFilters(output: String): Map<PackageId, String> {
+        val result = mutableMapOf<PackageId, String>()
+        var currentPackage: PackageId? = null
+        var weakestStatus: String? = null
+        var inSecondaryDex = false
+
+        fun flush() {
+            val pkg = currentPackage ?: return
+            val status = weakestStatus ?: return
+            result[pkg] = status
+        }
+
+        output.lineSequence().forEach { line ->
+            val header = packageHeaderRegex.matchEntire(line)
+            if (header != null) {
+                flush()
+                currentPackage = PackageId.parse(header.groupValues[1])
+                weakestStatus = null
+                inSecondaryDex = false
+                return@forEach
+            }
+            if (currentPackage == null) return@forEach
+            if (isSecondaryDexHeader(line)) {
+                inSecondaryDex = true
+                return@forEach
+            }
+            if (inSecondaryDex) return@forEach
+            statusRegex.findAll(line).forEach { match ->
+                val status = match.groupValues[1]
+                val current = weakestStatus
+                if (current == null || filterRank(status) < filterRank(current)) {
+                    weakestStatus = status
+                }
+            }
+        }
+        flush()
+        return result
+    }
+
+    fun artReportsFilter(output: String, filter: CompilerFilter): Boolean {
+        val statuses = primaryDexStatuses(output)
+        if (statuses.isNotEmpty()) return statuses.all { it == filter.flag }
+        return Regex("(?im)compiler.?filter\\s*[:=]\\s*${Regex.escape(filter.flag)}(?:\\s|$)").containsMatchIn(output)
+    }
+
+    fun artReportsSpeed(output: String): Boolean = artReportsFilter(output, CompilerFilter.SPEED)
 }
 
 enum class ValidationLevel { COMMAND, ART_STATE }
@@ -117,11 +223,27 @@ fun updatedSinceOptimization(installedVersionCode: Long?, record: OptimizationRe
     installedVersionCode != null && record?.optimizedVersionCode != null &&
         installedVersionCode != record.optimizedVersionCode
 
-fun needsOptimization(installed: InstalledPackage?, record: OptimizationRecord?): Boolean {
-    if (installed?.compilerFilter == "speed") return false
+fun needsOptimization(
+    installed: InstalledPackage?,
+    record: OptimizationRecord?,
+    targetFilter: CompilerFilter = CompilerFilter.SPEED,
+): Boolean {
+    val live = installed?.compilerFilter
+    if (targetFilter.isSatisfiedBy(live)) return false
     if (record == null) return true
     if (record.result != "Success") return false
-    return updatedSinceOptimization(installed?.versionCode, record)
+    val versionUnchanged = !updatedSinceOptimization(installed?.versionCode, record)
+    // Apps without a usage profile stay on verify after a successful speed-profile run.
+    if (targetFilter == CompilerFilter.SPEED_PROFILE &&
+        record.filter == CompilerFilter.SPEED_PROFILE.flag &&
+        record.validationLevel == ValidationLevel.COMMAND &&
+        versionUnchanged
+    ) {
+        return false
+    }
+    if (live != null) return true
+    if (!targetFilter.isSatisfiedBy(record.filter)) return true
+    return !versionUnchanged
 }
 
 fun pendingPackages(
@@ -129,8 +251,9 @@ fun pendingPackages(
     installed: Collection<PackageId>,
     versions: Map<PackageId, InstalledPackage>,
     records: Map<PackageId, OptimizationRecord>,
+    targetFilter: CompilerFilter = CompilerFilter.SPEED,
 ): List<PackageId> = configured.filter { id ->
-    id in installed && needsOptimization(versions[id], records[id])
+    id in installed && needsOptimization(versions[id], records[id], targetFilter)
 }
 
 data class OptimizationEvent(
@@ -144,13 +267,17 @@ data class OptimizationEvent(
     val connectionLost: Boolean = false,
 )
 
-fun terminalRecord(previous: OptimizationRecord?, event: OptimizationEvent): OptimizationRecord? {
+fun terminalRecord(
+    previous: OptimizationRecord?,
+    event: OptimizationEvent,
+    filter: CompilerFilter = CompilerFilter.SPEED,
+): OptimizationRecord? {
     event.record?.let { return it }
     if (event.phase != OptimizationPhase.FAILED && event.phase != OptimizationPhase.SKIPPED) return null
     return OptimizationRecord(
         event.packageId,
         previous?.optimizedVersionCode,
-        "speed",
+        filter.flag,
         event.atMillis,
         "${event.phase}: ${event.message}".take(240),
         previous?.validationLevel ?: ValidationLevel.COMMAND,
@@ -159,7 +286,11 @@ fun terminalRecord(previous: OptimizationRecord?, event: OptimizationEvent): Opt
 }
 
 class ArtOptimizer(private val shell: SafeShell, private val now: () -> Long = System::currentTimeMillis) {
-    fun optimize(packages: List<PackageId>, self: PackageId): Flow<OptimizationEvent> = flow {
+    fun optimize(
+        packages: List<PackageId>,
+        self: PackageId,
+        filter: CompilerFilter = CompilerFilter.SPEED,
+    ): Flow<OptimizationEvent> = flow {
         var completed = 0
         val selected = packages.distinct()
         for (id in selected) {
@@ -194,7 +325,11 @@ class ArtOptimizer(private val shell: SafeShell, private val now: () -> Long = S
                     continue
                 }
                 event(OptimizationPhase.COMPILING)
-                val compiled = shell.shell(SafeAdbCommand.CompileSpeed(id))
+                val compileCommand = when (filter) {
+                    CompilerFilter.SPEED -> SafeAdbCommand.CompileSpeed(id)
+                    CompilerFilter.SPEED_PROFILE -> SafeAdbCommand.CompileSpeedProfile(id)
+                }
+                val compiled = shell.shell(compileCommand)
                 if (!compiled.succeeded || Regex("(?i)\\bFailure\\b").containsMatchIn(compiled.output)) {
                     completed++
                     event(OptimizationPhase.FAILED, "Compilation failed: ${compiled.output.take(400)}")
@@ -217,16 +352,24 @@ class ArtOptimizer(private val shell: SafeShell, private val now: () -> Long = S
                 } catch (_: Exception) {
                     null
                 }
-                val level = if (art?.succeeded == true && PackageOutputParser.artReportsSpeed(art.output))
+                val level = if (art?.succeeded == true && PackageOutputParser.artReportsFilter(art.output, filter))
                     ValidationLevel.ART_STATE else ValidationLevel.COMMAND
-                val record = OptimizationRecord(id, afterVersion ?: versionCode, "speed", now(), "Success", level)
+                val record = OptimizationRecord(id, afterVersion ?: versionCode, filter.flag, now(), "Success", level)
+                val completionMessage = when {
+                    level == ValidationLevel.ART_STATE -> "ART state verified"
+                    filter == CompilerFilter.SPEED_PROFILE && art?.succeeded == true -> {
+                        val actual = PackageOutputParser.compilerFilter(art.output)
+                        if (actual != null && actual != filter.flag) "No usage profile yet ($actual)" else "Command validated"
+                    }
+                    else -> "Command validated"
+                }
                 completed++
-                event(OptimizationPhase.COMPLETED, if (level == ValidationLevel.ART_STATE) "ART state verified" else "Command validated", record)
+                event(OptimizationPhase.COMPLETED, completionMessage, record)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (lost: AdbConnectionException) {
                 val message = if (currentPhase == OptimizationPhase.COMPILING)
-                    "Compilation interrupted; result unknown. Retry the connection, then optimize again."
+                    "Compilation interrupted with result unknown. Retry the connection, then optimize again."
                 else "ADB connection lost during ${currentPhase.name.lowercase()}. Retry the connection."
                 completed++
                 event(OptimizationPhase.FAILED, message, connectionLost = true)

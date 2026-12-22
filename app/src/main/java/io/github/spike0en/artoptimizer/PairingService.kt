@@ -57,6 +57,7 @@ class PairingService : Service() {
     private var webServer: PairingWebServer? = null
     private var expiryJob: Job? = null
     private var pairingJob: Job? = null
+    private var watchJob: Job? = null
     @Volatile private var sessionId: String? = null
     @Volatile private var mode: PairingMode? = null
     @Volatile private var attempts = 0
@@ -67,8 +68,13 @@ class PairingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(
-            NotificationChannel(CHANNEL, "Wireless Debugging pairing", NotificationManager.IMPORTANCE_DEFAULT)
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.deleteNotificationChannel("pairing")
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_STATUS, "Pairing status", NotificationManager.IMPORTANCE_LOW),
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERT, "Pairing code prompt", NotificationManager.IMPORTANCE_HIGH),
         )
     }
 
@@ -110,7 +116,22 @@ class PairingService : Service() {
             accepting = true
             PairingSessionStore.update(PairingSessionState(selected, PairingStatus.READY, url,
                 if (selected == PairingMode.WEB) "Scan the QR code with another device on the same network"
-                else "Open the pairing-code dialog, then reply from the notification shade"))
+                else "Open Pair device with pairing code in Settings. A prompt will pop up when detected."))
+            if (selected == PairingMode.NOTIFICATION) {
+                val activeTransport = transport!!
+                watchJob = scope.launch {
+                    var wasAvailable = false
+                    activeTransport.discovery.collect { state ->
+                        val available = state.pairDevices.any(activeTransport::isLocalEndpoint)
+                        if (available && !wasAvailable && accepting && sessionId == id && pairingJob?.isActive != true) {
+                            showPairingAlertNotification(id, "Tap Enter code to enter the 6-digit code")
+                        } else if (!available && wasAvailable) {
+                            cancelPairingAlert()
+                        }
+                        wasAvailable = available
+                    }
+                }
+            }
             expiryJob = scope.launch {
                 delay(180_000)
                 finish(PairingStatus.EXPIRED, "Pairing timed out. Start again when ready")
@@ -134,7 +155,10 @@ class PairingService : Service() {
         var endpointFound = false
         PairingSessionStore.update(PairingSessionState(selected, PairingStatus.PAIRING,
             webServer?.url, "Pairing with this device"))
-        if (sessionId == id) showForegroundNotification(selected, id, "Pairing with this device")
+        if (sessionId == id) {
+            cancelPairingAlert()
+            showForegroundNotification(selected, id, "Pairing with this device")
+        }
         try {
             val activeTransport = transport ?: error("Pairing stopped")
             val endpoint = withTimeoutOrNull(20_000) {
@@ -159,30 +183,57 @@ class PairingService : Service() {
                 PairingSessionStore.update(PairingSessionState(selected, PairingStatus.FAILED,
                     webServer?.url, message))
                 showForegroundNotification(selected, id, message)
+                if (selected == PairingMode.NOTIFICATION && endpointFound) {
+                    showPairingAlertNotification(id, message)
+                }
             }
         }
     }
 
+    private fun buildEnterCodeAction(id: String): Notification.Action {
+        val actionIntent = Intent(this, PairingReplyReceiver::class.java).apply {
+            putExtra(EXTRA_SESSION, id)
+        }
+        val pending = PendingIntent.getBroadcast(this, 1, actionIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+        val reply = RemoteInput.Builder(REMOTE_INPUT_KEY).setLabel("Six-digit pairing code").build()
+        return Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_menu_edit),
+            "Enter code", pending).addRemoteInput(reply).build()
+    }
+
     private fun showForegroundNotification(selected: PairingMode, id: String, message: String? = null) {
-        val builder = Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("ART Optimizer pairing")
             .setContentText(message ?: if (selected == PairingMode.WEB) "Local pairing page is active"
-                else "Tap Enter code while the Settings dialog is open")
+                else "Searching for pairing dialog. Open Pair device with pairing code in Settings.")
             .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
         if (selected == PairingMode.NOTIFICATION) {
-            val actionIntent = Intent(this, PairingReplyReceiver::class.java).apply {
-                putExtra(EXTRA_SESSION, id)
-            }
-            val pending = PendingIntent.getBroadcast(this, 1, actionIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
-            val reply = RemoteInput.Builder(REMOTE_INPUT_KEY).setLabel("Six-digit pairing code").build()
-            builder.addAction(Notification.Action.Builder(
-                Icon.createWithResource(this, android.R.drawable.ic_menu_edit),
-                "Enter code", pending).addRemoteInput(reply).build())
+            builder.addAction(buildEnterCodeAction(id))
         }
         startForeground(NOTIFICATION_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+    }
+
+    private fun showPairingAlertNotification(id: String, message: String) {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val notification = Notification.Builder(this, CHANNEL_ALERT)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("Pairing service found")
+            .setContentText(message)
+            .setOnlyAlertOnce(false)
+            .setAutoCancel(false)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .addAction(buildEnterCodeAction(id))
+            .build()
+        manager.notify(ALERT_NOTIFICATION_ID, notification)
+    }
+
+    private fun cancelPairingAlert() {
+        runCatching {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(ALERT_NOTIFICATION_ID)
+        }
     }
 
     private fun notificationsAllowed(): Boolean {
@@ -219,8 +270,10 @@ class PairingService : Service() {
         accepting = false
         sessionId = null
         mode = null
+        watchJob?.cancel(); watchJob = null
         expiryJob?.cancel(); expiryJob = null
         pairingJob?.cancel(); pairingJob = null
+        cancelPairingAlert()
         webServer?.close(); webServer = null
         transport?.close(); transport = null
     }
@@ -245,8 +298,10 @@ class PairingService : Service() {
         const val EXTRA_CODE = "pairing_code"
         const val EXTRA_SESSION = "pairing_session"
         const val REMOTE_INPUT_KEY = "reply_code"
-        private const val CHANNEL = "pairing"
+        private const val CHANNEL_STATUS = "pairing_status"
+        private const val CHANNEL_ALERT = "pairing_found"
         private const val NOTIFICATION_ID = 101
+        private const val ALERT_NOTIFICATION_ID = 102
         private val CODE = Regex("^[0-9]{6}$")
 
         fun start(context: Context, mode: PairingMode) {

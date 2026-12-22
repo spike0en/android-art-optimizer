@@ -1,6 +1,7 @@
 package io.github.spike0en.artoptimizer
 
 import android.content.Context
+import androidx.core.content.edit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -29,6 +30,10 @@ class AppPersistence(context: Context) {
             }
             preferences.edit().putString("dark_mode", string).apply()
         }
+
+    var compilerFilter: CompilerFilter?
+        get() = CompilerFilter.fromFlag(preferences.getString("compiler_filter", null))
+        set(value) { preferences.edit { putString("compiler_filter", value?.flag) } }
 
     fun packages(): List<PackageId> = readArray("packages")
         .mapNotNull { PackageId.parse(it) }
@@ -74,7 +79,8 @@ class AppPersistence(context: Context) {
                     .getOrDefault(ValidationLevel.COMMAND)
                 val result = item.optString("result")
                 val time = item.optLong("time")
-                put(id, OptimizationRecord(id, version, "speed", time, result, level,
+                val filter = item.optString("filter").ifBlank { CompilerFilter.SPEED.flag }
+                put(id, OptimizationRecord(id, version, filter, time, result, level,
                     item.optLong("successTime", -1).takeIf { it >= 0 }
                         ?: time.takeIf { result == "Success" }))
             }
@@ -90,6 +96,7 @@ class AppPersistence(context: Context) {
                 .put("time", record.timestampMillis)
                 .put("successTime", record.lastSuccessfulAtMillis ?: -1L)
                 .put("result", record.result)
+                .put("filter", record.filter)
                 .put("validation", record.validationLevel.name))
         }
         preferences.edit().putString("records", array.toString()).apply()

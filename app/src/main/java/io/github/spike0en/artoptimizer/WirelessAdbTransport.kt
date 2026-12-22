@@ -39,6 +39,7 @@ interface DeviceTransport : SafeShell, ConsoleShell, AutoCloseable {
     val hasCredential: Boolean
     fun isLocalEndpoint(endpoint: MdnsEndpoint): Boolean
     fun startDiscovery()
+    fun stopDiscovery()
     suspend fun pair(endpoint: MdnsEndpoint, code: String)
     suspend fun connect(endpoint: LocalAdbEndpoint): DeviceProfile
     fun disconnect()
@@ -71,6 +72,7 @@ class WirelessAdbTransport(context: Context) : DeviceTransport {
         LocalConnectionPolicy.isLocal(endpoint.host, network.value)
 
     override fun startDiscovery() = mdns.start()
+    override fun stopDiscovery() = mdns.stop()
 
     override suspend fun pair(endpoint: MdnsEndpoint, code: String) = withContext(Dispatchers.IO) {
         require(endpoint.serviceType == MdnsServiceType.TLS_PAIRING)
@@ -102,24 +104,35 @@ class WirelessAdbTransport(context: Context) : DeviceTransport {
                 check(client.get() === next && network.value == connectionNetwork) { "Connection setup was cancelled" }
             }
             requireCurrent()
-            val probe = next.shell(SafeCommandRenderer.render(SafeAdbCommand.Probe))
-            check(probe.exitCode == 0 && probe.output.trim() == "art-optimizer-ready") {
-                "ADB shell probe failed"
-            }
-            fun prop(command: SafeAdbCommand): String {
+            val snapshot = runCatching {
+                next.shell(SafeCommandRenderer.render(SafeAdbCommand.DeviceSnapshot))
+            }.getOrNull()
+            val parsedSnapshot = if (snapshot != null && snapshot.exitCode == 0) {
+                PackageOutputParser.parseDeviceSnapshot(snapshot.output)
+            } else null
+            val profile = if (parsedSnapshot != null) {
+                parsedSnapshot
+            } else {
                 requireCurrent()
-                return next.shell(SafeCommandRenderer.render(command)).output.trim().take(120)
+                val probe = next.shell(SafeCommandRenderer.render(SafeAdbCommand.Probe))
+                check(probe.exitCode == 0 && probe.output.trim() == "art-optimizer-ready") {
+                    "ADB shell probe failed"
+                }
+                fun prop(command: SafeAdbCommand): String {
+                    requireCurrent()
+                    return next.shell(SafeCommandRenderer.render(command)).output.trim().take(120)
+                }
+                val id = prop(SafeAdbCommand.DeviceId).takeUnless {
+                    it.isBlank() || it == "null" || it == "unknown"
+                }
+                DeviceProfile(
+                    prop(SafeAdbCommand.Manufacturer),
+                    prop(SafeAdbCommand.Model),
+                    prop(SafeAdbCommand.AndroidRelease),
+                    prop(SafeAdbCommand.Sdk),
+                    id,
+                )
             }
-            val id = prop(SafeAdbCommand.DeviceId).takeUnless {
-                it.isBlank() || it == "null" || it == "unknown"
-            }
-            val profile = DeviceProfile(
-                prop(SafeAdbCommand.Manufacturer),
-                prop(SafeAdbCommand.Model),
-                prop(SafeAdbCommand.AndroidRelease),
-                prop(SafeAdbCommand.Sdk),
-                id,
-            )
             requireCurrent()
             profile
         } catch (error: Exception) {
@@ -129,7 +142,8 @@ class WirelessAdbTransport(context: Context) : DeviceTransport {
     }
 
     override suspend fun shell(command: SafeAdbCommand): ShellResult = operations.run(
-        if (command is SafeAdbCommand.CompileSpeed) 300_000 else 30_000, ::disconnect,
+        if (command is SafeAdbCommand.CompileSpeed || command is SafeAdbCommand.CompileSpeedProfile) 300_000 else 30_000,
+        ::disconnect,
     ) {
         execute(SafeCommandRenderer.render(command))
     }

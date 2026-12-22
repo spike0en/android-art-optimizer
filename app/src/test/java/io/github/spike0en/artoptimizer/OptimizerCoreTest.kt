@@ -14,10 +14,134 @@ class OptimizerCoreTest {
         assertEquals("pm path app.smarttube", SafeCommandRenderer.render(SafeAdbCommand.PackagePath(target)))
         assertEquals("cmd package compile -m speed -f app.smarttube",
             SafeCommandRenderer.render(SafeAdbCommand.CompileSpeed(target)))
+        assertEquals("cmd package compile -m speed-profile -f app.smarttube",
+            SafeCommandRenderer.render(SafeAdbCommand.CompileSpeedProfile(target)))
         assertEquals("pm art dump app.smarttube", SafeCommandRenderer.render(SafeAdbCommand.ArtDump(target)))
+        assertEquals("dumpsys package dexopt", SafeCommandRenderer.render(SafeAdbCommand.DexoptDump))
+        assertTrue(SafeCommandRenderer.render(SafeAdbCommand.DeviceSnapshot).contains("__PROBE__=art-optimizer-ready"))
         assertEquals("pm grant io.github.spike0en.artoptimizer android.permission.WRITE_SECURE_SETTINGS",
             SafeCommandRenderer.render(SafeAdbCommand.GrantSecureSettings))
         assertNull(PackageId.parse("app.smarttube; id"))
+    }
+
+    @Test fun deviceSnapshotParsesValidAndFallbackIdentity() {
+        val valid = """
+            __PROBE__=art-optimizer-ready
+            __ID__=abc123def
+            __MFR__=SkyworthDigital
+            __MDL__=UHD Google TV STB
+            __REL__=14
+            __SDK__=34
+        """.trimIndent()
+        val parsed = PackageOutputParser.parseDeviceSnapshot(valid)
+        assertNotNull(parsed)
+        assertEquals("SkyworthDigital", parsed!!.manufacturer)
+        assertEquals("UHD Google TV STB", parsed.model)
+        assertEquals("14", parsed.release)
+        assertEquals("34", parsed.sdk)
+        assertEquals("abc123def", parsed.stableId)
+        assertTrue(parsed.strongIdentity)
+
+        val nullId = valid.replace("abc123def", "null")
+        val weak = PackageOutputParser.parseDeviceSnapshot(nullId)
+        assertNotNull(weak)
+        assertNull(weak!!.stableId)
+        assertFalse(weak.strongIdentity)
+
+        val badProbe = valid.replace("art-optimizer-ready", "wrong")
+        assertNull(PackageOutputParser.parseDeviceSnapshot(badProbe))
+
+        val missingModel = valid.lines().filterNot { it.startsWith("__MDL__=") }.joinToString("\n")
+        assertNull(PackageOutputParser.parseDeviceSnapshot(missingModel))
+    }
+
+    @Test fun compilerFilterDefaultsAndSatisfactionMatchDeviceRoles() {
+        assertEquals(CompilerFilter.SPEED, CompilerFilter.defaultForDevice(isTv = true))
+        assertEquals(CompilerFilter.SPEED_PROFILE, CompilerFilter.defaultForDevice(isTv = false))
+        assertTrue(CompilerFilter.SPEED.isSatisfiedBy("speed"))
+        assertFalse(CompilerFilter.SPEED.isSatisfiedBy("speed-profile"))
+        assertTrue(CompilerFilter.SPEED_PROFILE.isSatisfiedBy("speed"))
+        assertTrue(CompilerFilter.SPEED_PROFILE.isSatisfiedBy("speed-profile"))
+        assertFalse(CompilerFilter.SPEED_PROFILE.isSatisfiedBy("verify"))
+        assertFalse(CompilerFilter.SPEED_PROFILE.isSatisfiedBy(null))
+        assertEquals(CompilerFilter.SPEED_PROFILE, CompilerFilter.fromFlag("speed-profile"))
+        assertNull(CompilerFilter.fromFlag("everything"))
+    }
+
+    @Test fun bulkCompilerFiltersParsesDexoptAndArtDumpOutput() {
+        val dexopt = """
+            Dexopt state:
+              [android]
+              [com.amazon.amazonvideo.livingroom]
+                path: /data/app/base.apk
+                  arm: [status=speed-profile] [reason=install-dm] [primary-abi]
+              [app.smarttube]
+                path: /data/app/smarttube/base.apk
+                  arm64: [status=speed] [reason=cmdline]
+                  arm: [status=speed] [reason=cmdline]
+              [com.mixed.abi]
+                path: /data/app/mixed/base.apk
+                  arm64: [status=speed] [reason=cmdline]
+                  secondary: [status=verify] [reason=vdex]
+              [com.mixed.profile]
+                path: /data/app/mixed2/base.apk
+                  arm64: [status=speed-profile] [reason=bg-dexopt]
+                  secondary: [status=verify] [reason=vdex]
+              [com.mixed.speed.profile]
+                path: /data/app/mixed3/base.apk
+                  arm64: [status=speed] [reason=cmdline]
+                  arm: [status=speed-profile] [reason=bg-dexopt]
+              [com.empty.pkg]
+              [com.android.bluetooth]
+                path: /apex/Bluetooth.apk
+                  arm: [status=verify] [reason=boot-after-ota]
+        """.trimIndent()
+        val filters = PackageOutputParser.bulkCompilerFilters(dexopt)
+        assertEquals("speed-profile", filters[PackageId.parse("com.amazon.amazonvideo.livingroom")])
+        assertEquals("speed", filters[PackageId.parse("app.smarttube")])
+        assertEquals("verify", filters[PackageId.parse("com.mixed.abi")])
+        assertEquals("verify", filters[PackageId.parse("com.mixed.profile")])
+        assertEquals("speed-profile", filters[PackageId.parse("com.mixed.speed.profile")])
+        assertNull(filters[PackageId.parse("com.empty.pkg")])
+        assertNull(filters[PackageId.parse("android")])
+        assertEquals("verify", filters[PackageId.parse("com.android.bluetooth")])
+        assertEquals("verify", PackageOutputParser.compilerFilter("arm64: [status=speed-profile]\nsecondary: [status=verify]"))
+        assertEquals("speed-profile", PackageOutputParser.compilerFilter("arm64: [status=speed]\narm: [status=speed-profile]"))
+        assertTrue(PackageOutputParser.artReportsFilter("arm64: [status=speed-profile] [reason=cmdline]", CompilerFilter.SPEED_PROFILE))
+        assertFalse(PackageOutputParser.artReportsFilter("arm64: [status=speed-profile]\nsecondary: [status=verify]", CompilerFilter.SPEED_PROFILE))
+        assertTrue(PackageOutputParser.artReportsFilter("compiler-filter: speed-profile", CompilerFilter.SPEED_PROFILE))
+    }
+
+    @Test fun secondaryDexFilesAreIgnoredWhenReadingPrimaryFilter() {
+        val dump = """
+            [com.twitter.android]
+              path: /data/app/twitter/base.apk
+                arm64: [status=speed-profile] [reason=boot-after-mainline-update] [primary-abi]
+              known secondary dex files:
+                /data/user/0/com.twitter.android/app_pccache2/5/pcam.jar (removed)
+                  arm64: [status=unknown] [reason=unknown] [primary-abi]
+                /data/user/0/com.twitter.android/app_pccache2/5/live.jar
+                  arm64: [status=verify] [reason=vdex] [primary-abi]
+            [com.fully.compiled]
+              path: /data/app/full/base.apk
+                arm64: [status=speed] [reason=cmdline] [primary-abi]
+              known secondary dex files:
+                /data/user/0/com.fully.compiled/cache/dyn.jar
+                  arm64: [status=verify] [reason=vdex]
+            [com.uncompiled.base]
+              path: /data/app/raw/base.apk
+                arm64: [status=verify] [reason=install] [primary-abi]
+        """.trimIndent()
+        val filters = PackageOutputParser.bulkCompilerFilters(dump)
+        assertEquals("speed-profile", filters[PackageId.parse("com.twitter.android")])
+        assertEquals("speed", filters[PackageId.parse("com.fully.compiled")])
+        assertEquals("verify", filters[PackageId.parse("com.uncompiled.base")])
+
+        val twitterOnly = dump.substringBefore("[com.fully.compiled]")
+        assertEquals("speed-profile", PackageOutputParser.compilerFilter(twitterOnly))
+        assertTrue(PackageOutputParser.artReportsFilter(twitterOnly, CompilerFilter.SPEED_PROFILE))
+        val fullOnly = dump.substringAfter("[com.fully.compiled]").substringBefore("[com.uncompiled.base]")
+        assertTrue(PackageOutputParser.artReportsFilter(fullOnly, CompilerFilter.SPEED))
     }
 
     @Test fun packageOutputToleratesOemNoise() {
@@ -189,6 +313,60 @@ class OptimizerCoreTest {
         assertEquals(emptyList<PackageId>(), pendingPackages(configured, installed, versions, recordsAllDone))
     }
 
+    @Test fun speedProfileModeValidatesAndPersistsFilter() = runBlocking {
+        val shell = FakeShell(artOutput = "arm64: [status=speed-profile] [reason=cmdline]")
+        val events = ArtOptimizer(shell) { 456L }.optimize(listOf(target), self, CompilerFilter.SPEED_PROFILE).toList()
+        assertTrue(shell.commands.any { it is SafeAdbCommand.CompileSpeedProfile })
+        assertFalse(shell.commands.any { it is SafeAdbCommand.CompileSpeed })
+        val record = events.last().record!!
+        assertEquals("speed-profile", record.filter)
+        assertEquals(ValidationLevel.ART_STATE, record.validationLevel)
+        assertEquals(456L, record.timestampMillis)
+    }
+
+    @Test fun speedProfilePendingLogicRespectsLiveAndRecordedFilters() {
+        val speedApp = requireNotNull(PackageId.parse("app.speed"))
+        val profileApp = requireNotNull(PackageId.parse("app.profile"))
+        val verifyApp = requireNotNull(PackageId.parse("app.verify"))
+        val configured = listOf(speedApp, profileApp, verifyApp)
+        val versions = mapOf(
+            speedApp to InstalledPackage(speedApp, 1L, "1.0", "speed"),
+            profileApp to InstalledPackage(profileApp, 1L, "1.0", "speed-profile"),
+            verifyApp to InstalledPackage(verifyApp, 1L, "1.0", "verify"),
+        )
+        assertEquals(
+            listOf(verifyApp),
+            pendingPackages(configured, configured, versions, emptyMap(), CompilerFilter.SPEED_PROFILE),
+        )
+        assertEquals(
+            listOf(profileApp, verifyApp),
+            pendingPackages(configured, configured, versions, emptyMap(), CompilerFilter.SPEED),
+        )
+        val profileSuccess = OptimizationRecord(target, 10L, "speed-profile", 100L, "Success", ValidationLevel.ART_STATE)
+        assertFalse(needsOptimization(InstalledPackage(target, 10L, "1.0"), profileSuccess, CompilerFilter.SPEED_PROFILE))
+        assertTrue(needsOptimization(InstalledPackage(target, 10L, "1.0"), profileSuccess, CompilerFilter.SPEED))
+        val speedSuccess = OptimizationRecord(target, 10L, "speed", 100L, "Success", ValidationLevel.ART_STATE)
+        assertFalse(needsOptimization(InstalledPackage(target, 10L, "1.0"), speedSuccess, CompilerFilter.SPEED_PROFILE))
+        assertTrue(needsOptimization(InstalledPackage(target, 10L, "1.0", "verify"), speedSuccess, CompilerFilter.SPEED_PROFILE))
+
+        val profileNoProfileYet = OptimizationRecord(target, 10L, "speed-profile", 100L, "Success", ValidationLevel.COMMAND)
+        assertFalse(needsOptimization(InstalledPackage(target, 10L, "1.0", "verify"), profileNoProfileYet, CompilerFilter.SPEED_PROFILE))
+        assertTrue(needsOptimization(InstalledPackage(target, 11L, "1.1", "verify"), profileNoProfileYet, CompilerFilter.SPEED_PROFILE))
+        assertTrue(needsOptimization(InstalledPackage(target, 10L, "1.0", "verify"), profileNoProfileYet, CompilerFilter.SPEED))
+
+        val profilePreviouslyVerified = OptimizationRecord(target, 10L, "speed-profile", 100L, "Success", ValidationLevel.ART_STATE)
+        assertTrue(needsOptimization(InstalledPackage(target, 10L, "1.0", "verify"), profilePreviouslyVerified, CompilerFilter.SPEED_PROFILE))
+    }
+
+    @Test fun speedProfileWithoutUsageProfileReportsVerifyFeedback() = runBlocking {
+        val shell = FakeShell(artOutput = "arm64: [status=verify] [reason=vdex]")
+        val events = ArtOptimizer(shell).optimize(listOf(target), self, CompilerFilter.SPEED_PROFILE).toList()
+        val done = events.last()
+        assertEquals(OptimizationPhase.COMPLETED, done.phase)
+        assertEquals(ValidationLevel.COMMAND, done.record?.validationLevel)
+        assertEquals("No usage profile yet (verify)", done.message)
+    }
+
     @Test fun pendingPackagesIncludesSystemPackagesWhenConfigured() {
         val systemApp = requireNotNull(PackageId.parse("com.android.vending"))
         val configured = listOf(systemApp)
@@ -210,7 +388,8 @@ class OptimizerCoreTest {
                 is SafeAdbCommand.PackagePath -> if (missing) ShellResult("", "not found", 1)
                     else ShellResult("package:/data/app/base.apk", "", 0)
                 is SafeAdbCommand.PackageDump -> ShellResult("versionCode=3 versionName=1.0", "", 0)
-                is SafeAdbCommand.CompileSpeed -> if (compileFails) ShellResult("Failure", "", 1)
+                is SafeAdbCommand.CompileSpeed,
+                is SafeAdbCommand.CompileSpeedProfile -> if (compileFails) ShellResult("Failure", "", 1)
                     else ShellResult("Success", "", 0)
                 is SafeAdbCommand.ArtDump -> ShellResult(artOutput, "", if (artOutput == "unsupported") 1 else 0)
                 else -> ShellResult("", "", 0)

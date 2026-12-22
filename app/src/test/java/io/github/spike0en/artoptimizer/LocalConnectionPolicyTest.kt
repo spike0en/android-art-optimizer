@@ -75,4 +75,12 @@ class LocalConnectionPolicyTest {
         assertEquals(NetworkRecovery.RECONNECT, LocalConnectionPolicy.recovery(LocalNetworkState(), ethernet, false, false))
         assertEquals(NetworkRecovery.UNAVAILABLE, LocalConnectionPolicy.recovery(LocalNetworkState(), wifi, false, false))
     }
+
+    @Test fun shizukuLocalBinderWorksWithoutNetworkAndRejectsArbitraryHosts() {
+        val shizuku = LocalAdbEndpoint("Shizuku", "local-binder", 0, AdbConnectionKind.SHIZUKU)
+        assertTrue(LocalConnectionPolicy.permits(shizuku, LocalNetworkState()))
+        assertEquals("Shizuku", LocalConnectionPolicy.connectionLabel(shizuku, LocalNetworkState()))
+        assertFalse(LocalConnectionPolicy.permits(shizuku.copy(host = "192.168.0.107"), wifi))
+        assertFalse(LocalConnectionPolicy.permits(shizuku.copy(port = 5555), wifi))
+    }
 }

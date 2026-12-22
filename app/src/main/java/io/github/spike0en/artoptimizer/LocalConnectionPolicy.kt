@@ -3,7 +3,11 @@ package io.github.spike0en.artoptimizer
 import java.net.InetAddress
 
 enum class LanTransport(val label: String) { ETHERNET("Ethernet"), WIFI("Wi-Fi") }
-enum class AdbConnectionKind(val label: String) { TLS("Wireless Debugging (TLS)"), ETHERNET_TCP("Ethernet ADB") }
+enum class AdbConnectionKind(val label: String) {
+    TLS("Wireless Debugging (TLS)"),
+    ETHERNET_TCP("Ethernet ADB"),
+    SHIZUKU("Shizuku (Local Binder)"),
+}
 
 data class LanLink(
     val id: String,
@@ -53,6 +57,7 @@ object LocalConnectionPolicy {
         AdbConnectionKind.ETHERNET_TCP -> endpoint.port == 5555 &&
             isLocal(endpoint.host, network) &&
             network.addresses(LanTransport.ETHERNET).any { sameAddress(endpoint.host, it) }
+        AdbConnectionKind.SHIZUKU -> endpoint.host == "local-binder" && endpoint.port == 0
     }
 
     fun candidates(network: LocalNetworkState, tls: List<LocalAdbEndpoint>): List<LocalAdbEndpoint> =
@@ -69,6 +74,9 @@ object LocalConnectionPolicy {
         else -> NetworkRecovery.UNAVAILABLE
     }
 
-    fun connectionLabel(endpoint: LocalAdbEndpoint, network: LocalNetworkState): String =
-        if (network.addresses(LanTransport.ETHERNET).any { sameAddress(endpoint.host, it) }) "Ethernet" else "Wi-Fi"
+    fun connectionLabel(endpoint: LocalAdbEndpoint, network: LocalNetworkState): String = when {
+        endpoint.kind == AdbConnectionKind.SHIZUKU -> "Shizuku"
+        network.addresses(LanTransport.ETHERNET).any { sameAddress(endpoint.host, it) } -> "Ethernet"
+        else -> "Wi-Fi"
+    }
 }
