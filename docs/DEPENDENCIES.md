@@ -10,5 +10,6 @@ Keep this file updated when adding non-AndroidX dependencies.
 | [spake2-java 1.1.1](https://github.com/Flyfish233/spake2-java) | Kadb pairing transitive dependency | GPL-3.0 | Resolved from JitPack, restricted to its group. App is GPLv3; matching sources are included with releases. |
 | ed25519-elisabeth / curve25519-elisabeth 0.1.0 | Pairing cryptography, transitive dependencies | MIT | Source archives and upstream attribution are included with releases. |
 | [ZXing core 3.5.4](https://github.com/zxing/zxing) | Render a QR code for the local pairing page | Apache-2.0 | QR generation is local; no scan or cloud service. |
+| [Shizuku API / Provider 13.1.5](https://github.com/RikkaApps/Shizuku-API) | Optional local Binder shell bridge when Shizuku is running | MIT | Works without Wi-Fi; falls back to Wireless Debugging or Ethernet ADB when unavailable. |
 
 See [third-party notices](../THIRD_PARTY_NOTICES.md) and the licenses bundled in the APK. Release helper scripts use Python's standard library and add no app dependency.
